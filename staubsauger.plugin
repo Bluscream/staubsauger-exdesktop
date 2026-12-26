@@ -1,0 +1,536 @@
+"""Staubsauger for exDesktop: sends the people Telegram shows you to your own seenbook server.
+
+Message texts, phone numbers and session data are never read into an event.
+Ids and event shapes match the Pyrobud module and seenbook's Telegram export importer.
+"""
+
+import json
+import os
+import queue
+import threading
+import time
+from collections import deque
+from urllib.parse import urlsplit
+
+import requests
+
+import file_utils
+from base_plugin import BasePlugin, HookResult
+from client_utils import get_messages_controller, get_user_config, send_request
+from hook_utils import find_class
+from org.telegram.tgnet import TLRPC
+from ui.bulletin import BulletinHelper
+from ui.settings import Divider, Header, Input, Switch, Text
+
+__id__ = "staubsauger_exd"
+__name__ = "Staubsauger"
+__version__ = "1.0.0"
+__description__ = "Sends the people Telegram shows you to your own seenbook server. Never sends message texts or phone numbers."
+__author__ = "Bluscream"
+__icon__ = "exteraPlugins/1"
+__category__ = "utilities"
+__desktop__ = True
+__desktop_os__ = "windows"
+__desktop_min_version__ = "7.5.4.1"
+__requirements__ = []
+__permissions__ = ["messages.read", "network", "hooks"]
+
+PATTERNS = {
+    "platform": "telegram",
+    "new_message": ("updateNewMessage", "TL_updateNewMessage"),
+    "profile_screen": "org.telegram.ui.ProfileActivity",
+    "events_path": "/api/v1/events",
+    "commands_path": "/api/v1/commands/stream",
+    "flood_wait": "FLOOD_WAIT_",
+    "blocked_by_sandbox": "exDesktop sandbox",
+    "local_hosts": ("localhost", "127.0.0.1", "::1"),
+    "statuses": {
+        "TL_userStatusOnline": "online",
+        "TL_userStatusOffline": "offline",
+        "TL_userStatusRecently": "recently",
+        "TL_userStatusLastWeek": "last_week",
+        "TL_userStatusLastMonth": "last_month",
+    },
+}
+
+CHANNEL_ID_BASE = 10 ** 12
+SHORT = 300
+LONG = 8000
+MAX_QUEUE = 20000
+MAX_BATCH = 500
+FLUSH_SECONDS = 10
+BASE_BACKOFF = 5
+MAX_BACKOFF = 300
+STREAM_IDLE = 90
+LOOKUP_SPACING = 3
+LOOKUP_GUARD = 600
+MAX_LOOKUPS_PER_HOUR = 120
+PROFILE_DELAY = 3
+
+
+def now_ms():
+    return int(time.time() * 1000)
+
+
+def backoff(failures):
+    return min(MAX_BACKOFF, BASE_BACKOFF * 2 ** min(failures, 10))
+
+
+def valid_server(url):
+    """Https only, so the token never travels in the clear. Plain http is fine on this computer."""
+    parts = urlsplit(url)
+    return bool(parts.hostname) and (
+        parts.scheme == "https" or (parts.scheme == "http" and parts.hostname in PATTERNS["local_hosts"]))
+
+
+# Mapping from Telegram objects to seenbook events
+
+
+def display_name(user):
+    name = " ".join(part for part in (user.first_name, user.last_name) if part)
+    return name[:SHORT] or None
+
+
+def account(user):
+    result = {"id": str(user.id), "bot": bool(user.bot)}
+    name = display_name(user)
+    if name:
+        result["displayName"] = name
+    username = user.username or next((u.username for u in getattr(user, "usernames", None) or [] if u.active), None)
+    if username:
+        result["username"] = username[:SHORT]
+    return result
+
+
+def chat_context(dialog_id, peer_type, user, chat):
+    """The same context ids the Bot API uses: -100… for channels and supergroups, -… for basic groups."""
+    if peer_type == "user":
+        context, name = {"type": "dm", "id": str(dialog_id)}, display_name(user) if user else None
+    elif peer_type == "chat":
+        context, name = {"type": "group", "id": str(dialog_id)}, chat and chat.title
+    else:
+        kind = "channel" if chat and chat.broadcast else "group"
+        context, name = {"type": kind, "id": str(dialog_id - CHANNEL_ID_BASE)}, chat and chat.title
+    if name:
+        context["name"] = name[:SHORT]
+    return context
+
+
+def message_event(update, sender, context):
+    occurrence = "%s:%d" % (context["id"], int(update["id"]))
+    return {
+        "id": "m:" + occurrence,
+        "type": "account_seen",
+        "at": int(update["date"]) * 1000,
+        "occurrenceId": occurrence,
+        "account": account(sender),
+        "context": context,
+    }
+
+
+def profile_event(user, about, at, blocked=False):
+    """An opened profile. A missing bio may just not be loaded yet, so it never clears a known one."""
+    details = account(user)
+    if about:
+        details["bio"] = about[:LONG]
+    if blocked or user.contact:
+        details["relationship"] = "blocked" if blocked else "friend"
+    return {"id": "l:%d:%d" % (user.id, at), "type": "account_seen", "at": at, "account": details, "sighting": False}
+
+
+def lookup_event(user, full, at):
+    """A freshly fetched profile, so an empty bio or photo really means there is none."""
+    event = profile_event(user, full.about, at, bool(full.blocked))
+    details = event["account"]
+    details["bio"] = full.about[:LONG] if full.about else None
+    status = PATTERNS["statuses"].get(type(user.status).__name__)
+    if status:
+        details["status"] = status
+    if type(user.photo).__name__ == "TL_userProfilePhotoEmpty":
+        details["avatar"] = None
+    return event
+
+
+class SseParser:
+    """Turns Server-Sent Events lines into (event, data) pairs."""
+
+    def __init__(self):
+        self.event = ""
+        self.data = []
+
+    def feed(self, line):
+        if not line:
+            done = (self.event or "message", "\n".join(self.data)) if self.data else None
+            self.event, self.data = "", []
+            return done
+        name, _, value = line.partition(":")
+        value = value.removeprefix(" ")
+        if name == "event":
+            self.event = value
+        elif name == "data":
+            self.data.append(value)
+        return None
+
+
+class LookupGate:
+    """Lets each command through once, each account once per guard time, and only so many per hour."""
+
+    def __init__(self):
+        self.commands = deque(maxlen=1000)
+        self.last = {}
+        self.hour = deque()
+
+    def admit(self, command, now):
+        if not isinstance(command, dict) or command.get("type") != "lookup_account":
+            return None
+        target, command_id = command.get("account"), command.get("id")
+        if not isinstance(target, dict) or target.get("platform") != PATTERNS["platform"] or command_id in self.commands:
+            return None
+        self.commands.append(command_id)
+        user_id = str(target.get("id"))
+        while self.hour and now - self.hour[0] >= 3600:
+            self.hour.popleft()
+        self.last = {key: at for key, at in self.last.items() if now - at < LOOKUP_GUARD}
+        if not user_id.isdigit() or user_id in self.last or len(self.hour) >= MAX_LOOKUPS_PER_HOUR:
+            return None
+        self.last[user_id] = now
+        self.hour.append(now)
+        return int(user_id)
+
+
+class StaubsaugerPlugin(BasePlugin):
+    def __init__(self):
+        super().__init__()
+        self._events = deque()
+        self._lock = threading.Lock()
+        self._send_lock = threading.Lock()
+        self._stop = threading.Event()
+        self._wake = threading.Event()
+        self._reconnect = threading.Event()
+        self._stream = None
+        self._lookups = queue.Queue(maxsize=200)
+        self._gate = LookupGate()
+        self._own_ids = set()
+        self._batch_size = MAX_BATCH
+        self._sent = 0
+        self._dropped = 0
+        self._dirty = False
+        self._status = "Nothing was sent yet."
+        self._path = None
+
+    # Lifecycle
+
+    def on_plugin_load(self):
+        self._path = os.path.join(file_utils.get_plugin_dir(__id__), "queue.json")
+        self._restore()
+        self.add_hook("TL_updateNewMessage")
+        self.hook_all_methods(find_class(PATTERNS["profile_screen"]), "onResume", after=self._on_profile)
+        for target in (self._send_loop, self._stream_loop, self._lookup_loop):
+            threading.Thread(target=target, name="staubsauger", daemon=True).start()
+
+    def on_plugin_unload(self):
+        self._stop.set()
+        self._wake.set()
+        self._reconnect.set()
+        self._close_stream()
+        self._persist()
+
+    # Collecting. These run on the client's main thread, so they only queue.
+
+    def _observer(self):
+        """The active account, or None while the client is locked or logged out."""
+        own_id = get_user_config().getClientUserId()
+        if not own_id:
+            return None
+        self._own_ids.add(own_id)
+        return own_id
+
+    def on_update_hook(self, update_name, account_index, update):
+        if update_name in PATTERNS["new_message"] and self._ready():
+            self._on_message(update)
+        return HookResult()
+
+    def _on_message(self, update):
+        sender_id, dialog_id = int(update.get("sender_id") or 0), int(update.get("dialog_id") or 0)
+        if update.get("out") and sender_id > 0:
+            self._own_ids.add(sender_id)
+        own_id = self._observer()
+        direct = update.get("peer_type") == "user"
+        if (not own_id or update.get("out") or update.get("post") or sender_id <= 0 or sender_id in self._own_ids
+                or not self.get_setting("direct" if direct else "groups", True)):
+            return
+        # exDesktop reports messages of every logged in account without saying which one, but only
+        # looks people up in the active one. Someone it cannot name there was seen by another account.
+        controller = get_messages_controller()
+        sender = controller.getUser(sender_id)
+        chat = None if direct else controller.getChat(-dialog_id)
+        if sender is None or not display_name(sender) or not (direct or (chat and chat.title)):
+            return
+        context = chat_context(dialog_id, update.get("peer_type"), sender if direct else None, chat)
+        self._enqueue(own_id, message_event(update, sender, context))
+
+    def _on_profile(self, param):
+        user_id = param.thisObject.getUserId()
+        if user_id and user_id > 0 and self._ready() and self.get_setting("profiles", True):
+            # The bio arrives a moment after the profile opens.
+            timer = threading.Timer(PROFILE_DELAY, self._queue_profile, (user_id,))
+            timer.daemon = True
+            timer.start()
+
+    def _queue_profile(self, user_id):
+        own_id = self._observer()
+        full = get_messages_controller().getUserFull(user_id)
+        if self._stop.is_set() or not own_id or user_id in self._own_ids or full is None or not display_name(full.user):
+            return
+        self._enqueue(own_id, profile_event(full.user, full.about, now_ms(), bool(full.blocked)))
+
+    # Queue
+
+    def _enqueue(self, observer, event):
+        with self._lock:
+            self._events.append([observer, event])
+            self._dirty = True
+            if len(self._events) > MAX_QUEUE:
+                self._events.popleft()
+                self._dropped += 1
+            full = len(self._events) >= MAX_BATCH
+        if full:
+            self._wake.set()
+
+    def _restore(self):
+        try:
+            with open(self._path, encoding="utf-8") as saved:
+                self._events.extend(json.load(saved))
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError) as e:
+            self.log("The saved queue could not be read: %s" % e)
+
+    def _persist(self):
+        with self._lock:
+            if not self._dirty:
+                return
+            events, self._dirty = list(self._events), False
+        try:
+            with open(self._path + ".tmp", "w", encoding="utf-8") as saved:
+                json.dump(events, saved)
+            os.replace(self._path + ".tmp", self._path)
+        except OSError as e:
+            self.log("The queue could not be saved: %s" % e)
+
+    # Sending
+
+    def _server(self):
+        return (self.get_setting("server", "") or "").strip().rstrip("/")
+
+    def _headers(self):
+        return {"Authorization": "Bearer " + (self.get_setting("token", "") or "").strip()}
+
+    def _ready(self):
+        return bool(valid_server(self._server()) and (self.get_setting("token", "") or "").strip())
+
+    def _post(self, observer, events):
+        body = {"v": 1, "observer": {"accountId": str(observer)}, "events": events}
+        return requests.post(self._server() + PATTERNS["events_path"], json=body, headers=self._headers(),
+                             timeout=60, allow_redirects=False)
+
+    def _next_batch(self):
+        with self._lock:
+            if not self._events:
+                return None, []
+            observer, batch = self._events[0][0], []
+            for owner, event in self._events:
+                if owner != observer or len(batch) >= self._batch_size:
+                    break
+                batch.append(event)
+            return observer, batch
+
+    def _remove(self, batch):
+        """Take a finished batch off the queue. Overflow may have pushed part of it out already."""
+        done = {id(event) for event in batch}
+        with self._lock:
+            while self._events and id(self._events[0][1]) in done:
+                self._events.popleft()
+            self._dirty = True
+
+    def _send_next(self):
+        """Send one batch. True means go on right away, False means wait first."""
+        observer, batch = self._next_batch()
+        if not batch:
+            return False
+        blocked = False
+        try:
+            response = self._post(observer, batch)
+            code = response.status_code
+        except (requests.RequestException, OSError) as e:
+            blocked, code = PATTERNS["blocked_by_sandbox"] in str(e), 0
+            if not blocked:
+                raise
+        if code == 200:
+            result = response.json()
+            rejected = result.get("rejected") or []
+            self._sent += int(result.get("accepted", 0))
+            self._batch_size = MAX_BATCH
+            self._status = "%s: the server took %d new events." % (time.strftime("%H:%M:%S"), result.get("accepted", 0))
+            if rejected:
+                self.log("The server rejected %d events, first reason: %s" % (len(rejected), rejected[0].get("error")))
+            self._remove(batch)
+            return True
+        if blocked or code in (400, 413):
+            # One bad event must not hold up the rest: narrow it down, then drop it.
+            if len(batch) > 1:
+                self._batch_size = max(1, len(batch) // 2)
+            else:
+                self._dropped += 1
+                self.log("Dropped one event that could not be sent (%s)." % ("sandbox" if blocked else code))
+                self._remove(batch)
+            return True
+        raise requests.HTTPError("HTTP %d" % code)
+
+    def _send_loop(self):
+        failures = 0
+        while not self._stop.is_set():
+            self._wake.wait(backoff(failures) if failures else FLUSH_SECONDS)
+            self._wake.clear()
+            try:
+                with self._send_lock:
+                    while not self._stop.is_set() and self._ready() and self._send_next():
+                        pass
+                failures = 0
+            except (requests.RequestException, OSError, ValueError) as e:
+                failures += 1
+                self._status = "%s: sending failed (%s), trying again in %d seconds." % (
+                    time.strftime("%H:%M:%S"), e if isinstance(e, requests.HTTPError) else type(e).__name__, backoff(failures))
+                self.log(self._status)
+                self._stop.wait(backoff(failures))
+            self._persist()
+
+    # Lookups the server asks for
+
+    def _close_stream(self):
+        stream = self._stream
+        if stream is not None:
+            stream.close()
+
+    def _listen(self):
+        headers = dict(self._headers(), Accept="text/event-stream")
+        with requests.get(self._server() + PATTERNS["commands_path"], headers=headers, stream=True,
+                          timeout=(30, STREAM_IDLE), allow_redirects=False) as response:
+            if response.status_code != 200:
+                raise requests.HTTPError("HTTP %d" % response.status_code)
+            self._stream = response
+            parser = SseParser()
+            for raw in response.iter_lines(chunk_size=1):
+                if self._stop.is_set() or self._reconnect.is_set():
+                    return
+                done = parser.feed(raw.decode("utf-8", "replace"))
+                if done and done[0] == "command":
+                    self._on_command(done[1])
+
+    def _on_command(self, data):
+        try:
+            user_id = self._gate.admit(json.loads(data), time.monotonic())
+            if user_id:
+                self._lookups.put_nowait(user_id)
+        except ValueError:
+            self.log("Ignored a command that is not JSON.")
+        except queue.Full:
+            self.log("Too many lookups are waiting, skipped one.")
+
+    def _stream_loop(self):
+        failures = 0
+        while not self._stop.is_set():
+            self._reconnect.clear()
+            if not (self._ready() and self.get_setting("lookups", True)):
+                self._reconnect.wait(FLUSH_SECONDS)
+                continue
+            started = time.monotonic()
+            try:
+                self._listen()
+            except Exception as e:  # closing the stream from another thread surfaces as many different errors
+                if not (self._stop.is_set() or self._reconnect.is_set()):
+                    self.log("The command stream ended: %s" % type(e).__name__)
+            self._stream = None
+            failures = 0 if time.monotonic() - started > STREAM_IDLE else failures + 1
+            self._reconnect.wait(backoff(failures))
+
+    def _lookup_loop(self):
+        while not self._stop.is_set():
+            try:
+                user_id = self._lookups.get(timeout=1)
+            except queue.Empty:
+                continue
+            wait = LOOKUP_SPACING
+            try:
+                wait = max(wait, self._look_up(user_id))
+            except Exception as e:  # one failed lookup must not end the loop
+                self.log("Looking up %d failed: %s" % (user_id, type(e).__name__))
+            self._stop.wait(wait)
+
+    def _look_up(self, user_id):
+        """Fetch one profile. Returns how many seconds Telegram asked to wait, usually 0."""
+        observer = self._observer()
+        peer = get_messages_controller().getInputUser(user_id)
+        if not observer or user_id in self._own_ids or not getattr(peer, "access_hash", 0):
+            return 0
+        answered, answer = threading.Event(), []
+
+        def on_answer(response, error):
+            answer.extend((response, error))
+            answered.set()
+
+        send_request(TLRPC.TL_users_getFullUser(id=peer), on_answer)
+        if not answered.wait(30) or self._stop.is_set():
+            return 0
+        response, error = answer
+        if error is not None:
+            text = str(getattr(error, "text", ""))
+            return int(text.rpartition("_")[2]) if text.startswith(PATTERNS["flood_wait"]) else 0
+        user = next((u for u in response.users if u.id == user_id), None)
+        if user is not None:
+            self._enqueue(observer, lookup_event(user, response.full_user, now_ms()))
+            self._wake.set()
+        return 0
+
+    # Settings
+
+    def _settings_changed(self, *_):
+        self._reconnect.set()
+        self._close_stream()
+        self._wake.set()
+
+    def _test(self, *_):
+        threading.Thread(target=self._run_test, daemon=True).start()
+
+    def _run_test(self):
+        observer = self._observer()
+        if not self._ready() or not observer:
+            BulletinHelper.show_error("Set an https server address and a client token first.")
+            return
+        try:
+            code = self._post(observer, []).status_code
+        except (requests.RequestException, OSError) as e:
+            BulletinHelper.show_error("The server could not be reached: %s" % type(e).__name__)
+            return
+        if code == 200:
+            BulletinHelper.show_success("The server accepted the token.")
+        else:
+            BulletinHelper.show_error("The server answered with HTTP %d." % code)
+
+    def create_settings(self):
+        return [
+            Header(text="seenbook"),
+            Input(key="server", text="Server address", default="", subtext="Nothing is collected while this is empty.",
+                  on_change=self._settings_changed),
+            Input(key="token", text="Client token", default="",
+                  subtext="Create one for Telegram in seenbook under Observers & tokens.", on_change=self._settings_changed),
+            Text(text="Test the connection", accent=True, on_click=self._test),
+            Divider(text="%d queued, %d sent, %d dropped. %s" % (
+                len(self._events), self._sent, self._dropped, self._status)),
+            Header(text="What to collect"),
+            Switch(key="groups", text="Groups", default=True, subtext="People who write in groups. Message texts are never sent."),
+            Switch(key="direct", text="Private chats", default=True, subtext="People who write to you directly."),
+            Switch(key="profiles", text="Profiles", default=True, subtext="Name, username and bio of profiles you open."),
+            Switch(key="lookups", text="Answer lookups", default=True, on_change=self._settings_changed,
+                   subtext="Fetch a profile again when you open that person in seenbook, up to %d an hour." % MAX_LOOKUPS_PER_HOUR),
+        ]
