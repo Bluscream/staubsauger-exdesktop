@@ -23,12 +23,13 @@ PEERS = {
     42: {"type": "user", "bare_id": "42", "access_hash": "7", "name": "Ada Lovelace", "username": "ada",
          "phone": "491701234567", "about": "Math", "contact": True},
     43: {"type": "user", "bare_id": "43", "name": ""},
+    44: {"type": "user", "bare_id": "44", "name": "Deleted Account", "deleted": True},
     -5: {"type": "chat", "bare_id": "5", "name": "Small group"},
     -1234567890: {"type": "channel", "bare_id": "1234567890", "name": "Big group", "megagroup": True},
 }
 
 extera = types.ModuleType("_extera")
-extera.peer_info = lambda ident: json.dumps(PEERS.get(ident, {"type": "user", "name": ""}))
+extera.peer_info = lambda ident: json.dumps(PEERS.get(ident, {}))  # the client answers {} for a peer it does not know
 extera.self_id = lambda: OWN
 extera.get_selected_account = lambda: 0
 extera.__getattr__ = lambda name: (lambda *args: None)
@@ -136,10 +137,17 @@ def test_other_chats():
 
 def test_skipped():
     for changes in ({"out": True, "sender_id": OWN}, {"post": True}, {"sender_id": -1234567890}, {"sender_id": 43},
-                    {"dialog_id": -777}, {"sender_id": OWN}):
+                    {"dialog_id": -777}, {"sender_id": OWN}, {"sender_id": 999}, {"sender_id": 44}):
         assert not feed(plugin(), **changes), changes
     assert not feed(plugin(groups=False)) and not feed(plugin(direct=False), dialog_id=42, peer_type="user")
     assert not feed(plugin(token="")) and not feed(plugin(server="http://example.com"))
+
+
+def test_server_address():
+    assert m.valid_server("https://seenbook.example") and m.valid_server("http://[::1]:8787")
+    assert not m.valid_server("http://10.0.0.5:8787") and not m.valid_server("seenbook.example")
+    assert not m.valid_server("http://[::1"), "a mistyped address must not raise in the threads that read it"
+    assert not feed(plugin(server="http://[::1"))
 
 
 def test_other_own_account():
@@ -191,6 +199,49 @@ def test_sandbox_block_is_isolated():
     assert not p._events and p._dropped == 1
 
 
+def test_refused_connection_drops_nothing():
+    p = plugin()
+    for i in range(3):
+        feed(p, id=i)
+
+    def refused(*args):
+        raise PermissionError("exDesktop sandbox: Internet access is not allowed for this plugin")
+    p._post = refused
+    try:
+        drain(p)
+        raise AssertionError("a refused connection must raise so the sender waits")
+    except PermissionError:
+        assert len(p._events) == 3 and p._dropped == 0 and p._batch_size == m.MAX_BATCH
+
+
+def test_saving_takes_turns():
+    p = plugin()
+    feed(p)
+    real_dump, writers, most = m.json.dump, [], []
+
+    def slow_dump(*args):
+        writers.append(1)
+        most.append(len(writers))
+        time.sleep(0.2)
+        real_dump(*args)
+        writers.pop()
+    m.json.dump = slow_dump
+    try:
+        first = threading.Thread(target=p._persist)
+        first.start()
+        time.sleep(0.05)
+        feed(p, id=10)
+        p._persist()
+        first.join()
+    finally:
+        m.json.dump = real_dump
+    assert most == [1, 1], most
+    again = plugin()
+    again._restore()
+    assert len(again._events) == 2
+    Path(p._path).unlink()
+
+
 def test_observers_do_not_mix():
     received.clear()
     p = plugin()
@@ -221,11 +272,25 @@ def test_gate():
     assert sum(gate.admit(command(f"x{i}", str(i + 100)), 800) is not None for i in range(300)) == 118
 
 
-def user_full():
+def user_full(**changes):
+    """An answer to users.getFullUser that went through the SDK's own reader, like a real one."""
+    import tl_runtime
     tl = m.TLRPC
-    user = tl.TL_user(id=42, access_hash=7, first_name="Ada", last_name="Lovelace", username="ada",
-                      status=tl.TL_userStatusRecently(), photo=tl.TL_userProfilePhotoEmpty())
-    return types.SimpleNamespace(users=[user], full_user=tl.TL_userFull(id=42, about=None, blocked=False))
+    user = tl.TL_user(**{"id": 42, "access_hash": 7, "first_name": "Ada", "last_name": "Lovelace", "username": "ada",
+                         "phone": "491701234567", "status": tl.TL_userStatusRecently(), **changes})
+    full = tl.TL_userFull(id=42, settings=tl.TL_peerSettings(), notify_settings=tl.TL_peerNotifySettings())
+    answer = tl.TL_users_userFull(full_user=full, chats=[], users=[user])
+    return tl_runtime.deserialize(tl_runtime.serialize(answer), "users.UserFull")
+
+
+def test_lookup_avatar():
+    tl = m.TLRPC
+    answer = user_full()
+    event = m.lookup_event(answer.users[0], answer.full_user, 5)
+    assert event["account"]["avatar"] is None and event["account"]["bio"] is None, "no photo arrives as no photo field"
+    assert "4917" not in json.dumps(event)
+    answer = user_full(photo=tl.TL_userProfilePhoto(photo_id=1, dc_id=4))
+    assert "avatar" not in m.lookup_event(answer.users[0], answer.full_user, 5)["account"]
 
 
 def test_whole_run():

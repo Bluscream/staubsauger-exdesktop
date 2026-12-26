@@ -24,7 +24,7 @@ from ui.settings import Divider, Header, Input, Switch, Text
 
 __id__ = "staubsauger_exd"
 __name__ = "Staubsauger"
-__version__ = "1.0.0"
+__version__ = "1.0.1"
 __description__ = "Sends the people Telegram shows you to your own seenbook server. Never sends message texts or phone numbers."
 __author__ = "Bluscream"
 __icon__ = "exteraPlugins/1"
@@ -42,8 +42,12 @@ PATTERNS = {
     "events_path": "/api/v1/events",
     "commands_path": "/api/v1/commands/stream",
     "flood_wait": "FLOOD_WAIT_",
-    "blocked_by_sandbox": "exDesktop sandbox",
+    # Only the refusal of one payload. A refused connection says something else and must not drop events.
+    "blocked_by_sandbox": "sending protected data is blocked",
     "local_hosts": ("localhost", "127.0.0.1", "::1"),
+    "lookup_command": "lookup_account",
+    "command_event": "command",
+    "photo": "TL_userProfilePhoto",
     "statuses": {
         "TL_userStatusOnline": "online",
         "TL_userStatusOffline": "offline",
@@ -78,7 +82,10 @@ def backoff(failures):
 
 def valid_server(url):
     """Https only, so the token never travels in the clear. Plain http is fine on this computer."""
-    parts = urlsplit(url)
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return False
     return bool(parts.hostname) and (
         parts.scheme == "https" or (parts.scheme == "http" and parts.hostname in PATTERNS["local_hosts"]))
 
@@ -87,6 +94,9 @@ def valid_server(url):
 
 
 def display_name(user):
+    """None for deleted accounts, because the client names them all "Deleted Account"."""
+    if user.deleted:
+        return None
     name = " ".join(part for part in (user.first_name, user.last_name) if part)
     return name[:SHORT] or None
 
@@ -146,7 +156,7 @@ def lookup_event(user, full, at):
     status = PATTERNS["statuses"].get(type(user.status).__name__)
     if status:
         details["status"] = status
-    if type(user.photo).__name__ == "TL_userProfilePhotoEmpty":
+    if type(user.photo).__name__ != PATTERNS["photo"]:
         details["avatar"] = None
     return event
 
@@ -181,7 +191,7 @@ class LookupGate:
         self.hour = deque()
 
     def admit(self, command, now):
-        if not isinstance(command, dict) or command.get("type") != "lookup_account":
+        if not isinstance(command, dict) or command.get("type") != PATTERNS["lookup_command"]:
             return None
         target, command_id = command.get("account"), command.get("id")
         if not isinstance(target, dict) or target.get("platform") != PATTERNS["platform"] or command_id in self.commands:
@@ -204,6 +214,7 @@ class StaubsaugerPlugin(BasePlugin):
         self._events = deque()
         self._lock = threading.Lock()
         self._send_lock = threading.Lock()
+        self._save_lock = threading.Lock()
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._reconnect = threading.Event()
@@ -307,16 +318,18 @@ class StaubsaugerPlugin(BasePlugin):
             self.log("The saved queue could not be read: %s" % e)
 
     def _persist(self):
-        with self._lock:
-            if not self._dirty:
-                return
-            events, self._dirty = list(self._events), False
-        try:
-            with open(self._path + ".tmp", "w", encoding="utf-8") as saved:
-                json.dump(events, saved)
-            os.replace(self._path + ".tmp", self._path)
-        except OSError as e:
-            self.log("The queue could not be saved: %s" % e)
+        # Unloading saves from the main thread while the sender may be saving too.
+        with self._save_lock:
+            with self._lock:
+                if not self._dirty:
+                    return
+                events, self._dirty = list(self._events), False
+            try:
+                with open(self._path + ".tmp", "w", encoding="utf-8") as saved:
+                    json.dump(events, saved)
+                os.replace(self._path + ".tmp", self._path)
+            except OSError as e:
+                self.log("The queue could not be saved: %s" % e)
 
     # Sending
 
@@ -424,7 +437,7 @@ class StaubsaugerPlugin(BasePlugin):
                 if self._stop.is_set() or self._reconnect.is_set():
                     return
                 done = parser.feed(raw.decode("utf-8", "replace"))
-                if done and done[0] == "command":
+                if done and done[0] == PATTERNS["command_event"]:
                     self._on_command(done[1])
 
     def _on_command(self, data):
