@@ -1,0 +1,2 @@
+* text=auto eol=lf
+*.plugin text eol=lf linguist-language=Python

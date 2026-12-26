@@ -1,3 +1,4 @@
+# -*- mode: python -*-
 """Staubsauger for exDesktop: sends the people Telegram shows you to your own seenbook server.
 
 Message texts, phone numbers and session data are never read into an event.
